@@ -1,203 +1,203 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8" />
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <title>IOP Segment Click Counter</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <link rel="stylesheet" href="https://js.arcgis.com/4.29/esri/themes/light/main.css" />
-  <style>
-    html, body, #viewDiv { height: 100%; margin: 0; }
-    .ui {
-      position: absolute; top: 10px; left: 10px; z-index: 10;
-      background: rgba(255,255,255,0.95); border-radius: 10px; padding: 10px 12px;
-      box-shadow: 0 6px 18px rgba(0,0,0,0.1); font-family: ui-sans-serif, system-ui;
-    }
-    .ui h3 { margin: 0 0 8px; font-size: 15px; }
-    .ui button {
-      display:block; width:100%; margin:6px 0; padding:9px 12px; border-radius:10px;
-      border:1px solid #dcdcdc; background:#fff; cursor:pointer; font-weight:600;
-    }
-    .ui button.active { background:#005ea5; color:#fff; border-color:#005ea5; }
-    .ui .note { font-size: 12px; color: #555; margin-top: 6px; line-height:1.3; }
-  </style>
+
+  <!-- ArcGIS JS API -->
+  <link rel="stylesheet" href="https://js.arcgis.com/4.29/esri/themes/light/main.css"/>
   <script src="https://js.arcgis.com/4.29/"></script>
+
+  <style>
+    html, body, #viewDiv { height: 100%; width: 100%; margin: 0; padding: 0; }
+    .panel {
+      position: absolute;
+      top: 16px; left: 16px;
+      background: #fff; padding: 10px 10px 8px;
+      border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,.15);
+      width: 270px; font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+    }
+    .panel h3 { margin: 0 0 8px; font-size: 16px; }
+    .btn { width: 100%; padding: 10px; border-radius: 6px; border: 1px solid #d0d0d0;
+           background:#0b5cab; color:#fff; font-weight:600; cursor:pointer; margin-bottom:8px; }
+    .btn.secondary { background:#fff; color:#0b5cab; border-color:#0b5cab; }
+    .btn[disabled]{ opacity:.5; cursor:not-allowed; }
+    .note { font-size: 12px; color:#666; line-height:1.35; }
+  </style>
 </head>
 <body>
   <div id="viewDiv"></div>
 
-  <div class="ui">
+  <div class="panel" id="controls">
     <h3>IOP Route Voting</h3>
-    <button id="tapModeBtn" class="active">Tap-to-Count (instant)</button>
-    <button id="routeModeBtn">Route Mode (select & record)</button>
-    <button id="recordBtn" disabled>Record Route (+1 to all selected)</button>
+    <button id="tapBtn" class="btn">Tap-to-Count (instant)</button>
+    <button id="routeBtn" class="btn secondary">Route Mode (select & record)</button>
+    <button id="recordBtn" class="btn" disabled>Record Route (+1 to all selected)</button>
     <div class="note">
-      • Tap Mode: click a segment to add +1 immediately.<br/>
-      • Route Mode: click segments along a route, then “Record Route”.
+      • <b>Tap Mode:</b> click a segment to add +1 immediately.<br/>
+      • <b>Route Mode:</b> click segments along a route, then “Record Route”.
     </div>
   </div>
 
   <script>
-    /**** CONFIGURE HERE ****/
-    // Your editable view layer (update-only). Must allow Update on attributes.
-    const ROADS_FEATURE_LAYER_URL =
-      "https://services2.arcgis.com/BTzI2Eau2uhzyzR0/arcgis/rest/services/IOP_Clicks_Record_View/FeatureServer/0";
+    /**************************************************************
+     * 1) EDIT THIS if needed: your editable roads layer (the VIEW)
+     **************************************************************/
+    const ROADS_URL = "https://services2.arcgis.com/BTzI2Eau2uhzyzR0/arcgis/rest/services/IOP_Clicks_Record_View/FeatureServer/0";
 
-    // Optional: a standalone log table in the same service for perfect concurrency (leave "" to disable)
-    const TALLY_TABLE_URL = ""; // e.g. "https://.../FeatureServer/1"
+    /**************************************************************
+     * App state
+     **************************************************************/
+    let mode = "tap"; // "tap" | "route"
+    const selectedOIDs = new Set();  // route-mode selection (OBJECTIDs)
 
-    // Optional map center (Isle of Palms approximate) and zoom:
-    const MAP_CENTER = [-79.7608, 32.8021];
-    const MAP_ZOOM = 14;
+    // UI elements
+    const tapBtn    = document.getElementById("tapBtn");
+    const routeBtn  = document.getElementById("routeBtn");
+    const recordBtn = document.getElementById("recordBtn");
 
+    function setMode(newMode){
+      mode = newMode;
+      if (mode === "tap") {
+        tapBtn.classList.remove("secondary");
+        routeBtn.classList.add("secondary");
+        recordBtn.disabled = true;
+        selectedOIDs.clear();
+        updateRecordBtnLabel();
+      } else {
+        tapBtn.classList.add("secondary");
+        routeBtn.classList.remove("secondary");
+        recordBtn.disabled = (selectedOIDs.size === 0);
+      }
+    }
+
+    function updateRecordBtnLabel(){
+      recordBtn.textContent = selectedOIDs.size > 0
+        ? `Record Route (+1 to ${selectedOIDs.size} selected)`
+        : "Record Route (+1 to all selected)";
+    }
+
+    tapBtn.addEventListener("click", () => setMode("tap"));
+    routeBtn.addEventListener("click", () => setMode("route"));
+
+    /**************************************************************
+     * ArcGIS map
+     **************************************************************/
     require([
       "esri/Map",
       "esri/views/MapView",
-      "esri/layers/FeatureLayer",
-      "esri/rest/support/Query"
-    ], (Map, MapView, FeatureLayer, Query) => {
+      "esri/layers/FeatureLayer"
+    ], (Map, MapView, FeatureLayer) => {
 
-      const roads = new FeatureLayer({
-        url: ROADS_FEATURE_LAYER_URL,
-        outFields: ["*"],
-        popupEnabled: false // keep it private/clean
+      const roadsLayer = new FeatureLayer({
+        url: ROADS_URL,
+        outFields: ["*"], // we need OBJECTID, Clicks, ST_SEG_KEY (etc.)
+        popupEnabled: false
       });
 
       const map = new Map({
         basemap: "gray-vector",
-        layers: [roads]
+        layers: [roadsLayer]
       });
 
       const view = new MapView({
         container: "viewDiv",
         map,
-        center: MAP_CENTER,
-        zoom: MAP_ZOOM,
-        constraints: { snapToZoom: false }
+        center: [-79.761, 32.802],   // approx IOP
+        zoom: 14,
+        constraints: { snapToZoom:false },
+        popup: { autoOpenEnabled: false }
       });
 
-      // --- UI state
-      const tapModeBtn   = document.getElementById("tapModeBtn");
-      const routeModeBtn = document.getElementById("routeModeBtn");
-      const recordBtn    = document.getElementById("recordBtn");
-      let mode = "tap"; // "tap" | "route"
-      let selectedObjectIds = new Set();
+      // CLICK HANDLER
+      view.on("click", (event) => {
+        view.hitTest(event).then(async (response) => {
+          const result = response.results.find(r => r.graphic && r.graphic.layer === roadsLayer);
+          if (!result) { return; }
 
-      function setMode(newMode) {
-        mode = newMode;
-        tapModeBtn.classList.toggle("active", mode === "tap");
-        routeModeBtn.classList.toggle("active", mode === "route");
-        recordBtn.disabled = (mode !== "route");
-        selectedObjectIds.clear();
-      }
+          const graphic = result.graphic;
+          const attrs   = graphic.attributes;
+          const oid     = attrs.OBJECTID;
 
-      // --- Helpers
-      async function incrementOne(graphic) {
-        const oidField = roads.objectIdField;
-        const oid = graphic.attributes[oidField];
+          // VISUAL FEEDBACK: briefly highlight the clicked segment
+          view.whenLayerView(roadsLayer).then((lv) => {
+            const handle = lv.highlight(graphic);
+            setTimeout(() => handle.remove(), 1200); // 1.2s glow
+          });
 
-        // Fetch the freshest Clicks value to reduce race conditions
-        const q = roads.createQuery();
-        q.objectIds = [oid];
-        q.outFields = ["Clicks", "ST_SEG_KEY"];
-        q.returnGeometry = false;
-        const fs = await roads.queryFeatures(q);
-        if (!fs.features.length) return;
-
-        const f = fs.features[0];
-        const current = Number(f.attributes.Clicks) || 0;
-        const updates = [{ attributes: { [oidField]: oid, Clicks: current + 1 } }];
-
-        const res = await roads.applyEdits({ updates });
-        if (res.updateResults?.[0]?.success && TALLY_TABLE_URL) {
-          // Optional: insert a log row for analytics/concurrency
-          try {
-            await fetch(`${TALLY_TABLE_URL}/addFeatures`, {
-              method: "POST",
-              headers: { "Content-Type": "application/x-www-form-urlencoded" },
-              body: new URLSearchParams({
-                f: "json",
-                features: JSON.stringify([{
-                  attributes: {
-                    ST_SEG_KEY: f.attributes.ST_SEG_KEY ?? null,
-                    timestamp: Date.now(),
-                    mode: "tap"
-                  }
-                }])
-              })
-            });
-          } catch (e) {/* ignore log errors */}
-        }
-      }
-
-      async function incrementBatch(objectIds) {
-        if (!objectIds.size) return;
-        const q = roads.createQuery();
-        q.objectIds = Array.from(objectIds);
-        q.outFields = ["Clicks", "ST_SEG_KEY"];
-        q.returnGeometry = false;
-
-        const fs = await roads.queryFeatures(q);
-        if (!fs.features.length) return;
-
-        const updates = fs.features.map(f => {
-          const clicks = Number(f.attributes.Clicks) || 0;
-          return { attributes: { [roads.objectIdField]: f.attributes[roads.objectIdField], Clicks: clicks + 1 } };
+          if (mode === "tap") {
+            // instant +1
+            await incrementOne(oid, attrs);
+          } else {
+            // route mode: just remember selection (avoid duplicates)
+            selectedOIDs.add(oid);
+            updateRecordBtnLabel();
+            recordBtn.disabled = selectedOIDs.size === 0;
+          }
         });
+      });
 
-        const res = await roads.applyEdits({ updates });
-        if (res.updateResults?.every(r => r.success) && TALLY_TABLE_URL) {
-          try {
-            const logFeats = fs.features.map(f => ({
-              attributes: {
-                ST_SEG_KEY: f.attributes.ST_SEG_KEY ?? null,
-                timestamp: Date.now(),
-                mode: "route"
-              }
-            }));
-            await fetch(`${TALLY_TABLE_URL}/addFeatures`, {
-              method: "POST",
-              headers: { "Content-Type": "application/x-www-form-urlencoded" },
-              body: new URLSearchParams({ f:"json", features: JSON.stringify(logFeats) })
-            });
-          } catch (e) {}
+      // INCREMENT ONE FEATURE
+      async function incrementOne(oid, cachedAttrs){
+        try {
+          // use cached Clicks when available, fallback to 0
+          const current = Number(cachedAttrs?.Clicks ?? 0);
+          const updates = [{
+            attributes: {
+              OBJECTID: oid,
+              Clicks: current + 1
+            }
+          }];
+          const res = await roadsLayer.applyEdits({ updateFeatures: updates });
+          // could add small toast/log here if you want
+        } catch (err) {
+          console.error("Increment failed", err);
         }
       }
 
-      // --- TAP MODE: one click = +1 immediately
-      view.on("click", async (evt) => {
-        if (mode !== "tap") return;
-        const hit = await view.hitTest(evt);
-        const roadHit = hit?.results?.find(r => r.graphic?.layer === roads);
-        if (!roadHit) return;
-        await incrementOne(roadHit.graphic);
-        // No visible feedback (privacy). Add a toast if you want.
-      });
+      // INCREMENT MANY (route mode)
+      async function incrementMany(oids){
+        if (!oids.length) return;
+        try {
+          // fetch freshest Clicks values for all OIDs to avoid overwrite issues
+          const query = roadsLayer.createQuery();
+          query.objectIds = oids;
+          query.outFields = ["OBJECTID", "Clicks"];
+          const fresh = await roadsLayer.queryFeatures(query);
 
-      // --- ROUTE MODE: click to toggle many segments, then record once
-      view.on("click", async (evt) => {
-        if (mode !== "route") return;
-        const hit = await view.hitTest(evt);
-        const roadHit = hit?.results?.find(r => r.graphic?.layer === roads);
-        if (!roadHit) return;
-        const oid = roadHit.graphic.attributes[roads.objectIdField];
-        if (selectedObjectIds.has(oid)) selectedObjectIds.delete(oid);
-        else selectedObjectIds.add(oid);
-        // Keep selection invisible to other users by design
-      });
+          const updates = fresh.features.map(f => ({
+            attributes: {
+              OBJECTID: f.attributes.OBJECTID,
+              Clicks: Number(f.attributes.Clicks ?? 0) + 1
+            }
+          }));
 
-      // Buttons
-      tapModeBtn.onclick   = () => setMode("tap");
-      routeModeBtn.onclick = () => setMode("route");
-      recordBtn.onclick    = async () => {
-        if (!selectedObjectIds.size) return;
+          await roadsLayer.applyEdits({ updateFeatures: updates });
+        } catch (err) {
+          console.error("Batch increment failed", err);
+        }
+      }
+
+      // RECORD ROUTE button
+      recordBtn.addEventListener("click", async () => {
+        if (selectedOIDs.size === 0) return;
         recordBtn.disabled = true;
-        await incrementBatch(selectedObjectIds);
-        selectedObjectIds.clear();
-        recordBtn.disabled = false;
-      };
 
-      view.when(() => setMode("tap"));
+        const oids = Array.from(selectedOIDs);
+        await incrementMany(oids);
+
+        // clear selection
+        selectedOIDs.clear();
+        updateRecordBtnLabel();
+        // re-enable
+        recordBtn.disabled = true;
+      });
+
+      // default start mode
+      setMode("tap");
     });
   </script>
 </body>
 </html>
+
