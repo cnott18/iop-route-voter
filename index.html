@@ -127,10 +127,10 @@
           });
 
           if (mode === "tap") {
-            // instant +1
-            await incrementOne(oid, attrs);
+            // instant +1 and show confirmation popup at the click point
+            await incrementOne(oid, attrs, event.mapPoint);
           } else {
-            // route mode: just remember selection (avoid duplicates)
+            // route mode: remember selection (avoid duplicates)
             selectedOIDs.add(oid);
             updateRecordBtnLabel();
             recordBtn.disabled = selectedOIDs.size === 0;
@@ -138,21 +138,41 @@
         });
       });
 
-      // INCREMENT ONE FEATURE
-      async function incrementOne(oid, cachedAttrs){
+      // INCREMENT ONE FEATURE (+ popup confirmation)
+      async function incrementOne(oid, cachedAttrs, mapPoint){
         try {
-          // use cached Clicks when available, fallback to 0
           const current = Number(cachedAttrs?.Clicks ?? 0);
-          const updates = [{
-            attributes: {
-              OBJECTID: oid,
-              Clicks: current + 1
-            }
-          }];
-          const res = await roadsLayer.applyEdits({ updateFeatures: updates });
-          // could add small toast/log here if you want
+
+          const res = await roadsLayer.applyEdits({
+            updateFeatures: [{ attributes: { OBJECTID: oid, Clicks: current + 1 } }]
+          });
+
+          // Query the fresh value so we can show it in a popup
+          const q = roadsLayer.createQuery();
+          q.objectIds = [oid];
+          q.outFields = ["OBJECTID","Clicks","ST_SEG_KEY"];
+          const fs = await roadsLayer.queryFeatures(q);
+          const f  = fs.features[0];
+          const newClicks = f?.attributes?.Clicks;
+
+          // Popup confirmation
+          view.popup.open({
+            location: mapPoint,
+            title: "Recorded ✓",
+            content: `Segment clicks: <b>${newClicks}</b>`,
+            dockEnabled: false
+          });
+          // auto close shortly
+          setTimeout(() => view.popup.close(), 1200);
+
         } catch (err) {
           console.error("Increment failed", err);
+          view.popup.open({
+            location: mapPoint,
+            title: "Error",
+            content: "Could not record this click."
+          });
+          setTimeout(() => view.popup.close(), 1600);
         }
       }
 
@@ -187,10 +207,18 @@
         const oids = Array.from(selectedOIDs);
         await incrementMany(oids);
 
+        // Route confirmation popup (center of view)
+        view.popup.open({
+          location: view.center,
+          title: "Route recorded ✓",
+          content: `Updated <b>${oids.length}</b> segments.`,
+          dockEnabled: false
+        });
+        setTimeout(() => view.popup.close(), 1400);
+
         // clear selection
         selectedOIDs.clear();
         updateRecordBtnLabel();
-        // re-enable
         recordBtn.disabled = true;
       });
 
@@ -200,4 +228,5 @@
   </script>
 </body>
 </html>
+
 
