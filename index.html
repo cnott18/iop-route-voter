@@ -36,7 +36,7 @@
     <button id="recordBtn" class="btn" disabled>Record Route (+1 to all selected)</button>
     <div class="note">
       • <b>Tap Mode:</b> click a segment to add +1 immediately.<br/>
-      • <b>Route Mode:</b> click segments along a route, then “Record Route”.
+      • <b>Route Mode:</b> click segments along a route (they stay highlighted), then “Record Route”.
     </div>
   </div>
 
@@ -50,7 +50,9 @@
      * App state
      **************************************************************/
     let mode = "tap"; // "tap" | "route"
-    const selectedOIDs = new Set();  // route-mode selection (OBJECTIDs)
+    const selectedOIDs = new Set();    // route-mode selection (OBJECTIDs)
+    let roadsLayerView = null;         // FeatureLayerView once ready
+    let routeHighlightHandle = null;   // persistent highlight for route mode
 
     // UI elements
     const tapBtn    = document.getElementById("tapBtn");
@@ -62,13 +64,15 @@
       if (mode === "tap") {
         tapBtn.classList.remove("secondary");
         routeBtn.classList.add("secondary");
-        recordBtn.disabled = true;
         selectedOIDs.clear();
         updateRecordBtnLabel();
+        recordBtn.disabled = true;
+        clearRouteHighlight();
       } else {
         tapBtn.classList.add("secondary");
         routeBtn.classList.remove("secondary");
         recordBtn.disabled = (selectedOIDs.size === 0);
+        updateRouteHighlight(); // show any existing selection
       }
     }
 
@@ -76,6 +80,22 @@
       recordBtn.textContent = selectedOIDs.size > 0
         ? `Record Route (+1 to ${selectedOIDs.size} selected)`
         : "Record Route (+1 to all selected)";
+    }
+
+    function clearRouteHighlight(){
+      if (routeHighlightHandle) {
+        routeHighlightHandle.remove();
+        routeHighlightHandle = null;
+      }
+    }
+
+    function updateRouteHighlight(){
+      if (!roadsLayerView) return;
+      clearRouteHighlight();
+      if (selectedOIDs.size > 0) {
+        // highlight accepts an array of objectIds
+        routeHighlightHandle = roadsLayerView.highlight(Array.from(selectedOIDs));
+      }
     }
 
     tapBtn.addEventListener("click", () => setMode("tap"));
@@ -92,7 +112,7 @@
 
       const roadsLayer = new FeatureLayer({
         url: ROADS_URL,
-        outFields: ["*"], // we need OBJECTID, Clicks, ST_SEG_KEY (etc.)
+        outFields: ["*"], // need OBJECTID, Clicks, ST_SEG_KEY (etc.)
         popupEnabled: false
       });
 
@@ -110,81 +130,90 @@
         popup: { autoOpenEnabled: false }
       });
 
-      // CLICK HANDLER
+      // get the layerView so we can use persistent highlight
+      view.when(() => {
+        view.whenLayerView(roadsLayer).then(lv => {
+          roadsLayerView = lv;
+        });
+      });
+
+      // CLICK HANDLER (both modes)
       view.on("click", (event) => {
         view.hitTest(event).then(async (response) => {
           const result = response.results.find(r => r.graphic && r.graphic.layer === roadsLayer);
-          if (!result) { return; }
+          if (!result) return;
 
           const graphic = result.graphic;
           const attrs   = graphic.attributes;
           const oid     = attrs.OBJECTID;
 
-          // VISUAL FEEDBACK: briefly highlight the clicked segment
-          view.whenLayerView(roadsLayer).then((lv) => {
-            const handle = lv.highlight(graphic);
-            setTimeout(() => handle.remove(), 1200); // 1.2s glow
-          });
-
           if (mode === "tap") {
-            // instant +1 and show confirmation popup at the click point
-            await incrementOne(oid, attrs, event.mapPoint);
+            // brief per-click highlight for feedback
+            if (roadsLayerView) {
+              const h = roadsLayerView.highlight(oid);
+              setTimeout(() => h.remove(), 1200); // 1.2s glow
+            }
+            // instant +1 and popup confirmation at click point
+            await incrementOne(roadsLayer, view, oid, attrs, event.mapPoint);
+
           } else {
-            // route mode: remember selection (avoid duplicates)
-            selectedOIDs.add(oid);
+            // ROUTE MODE: toggle selection of this segment
+            if (selectedOIDs.has(oid)) selectedOIDs.delete(oid);
+            else selectedOIDs.add(oid);
+
             updateRecordBtnLabel();
-            recordBtn.disabled = selectedOIDs.size === 0;
+            recordBtn.disabled = (selectedOIDs.size === 0);
+            updateRouteHighlight(); // keep whole route lit until record
           }
         });
       });
 
       // INCREMENT ONE FEATURE (+ popup confirmation)
-      async function incrementOne(oid, cachedAttrs, mapPoint){
+      async function incrementOne(layer, mapView, oid, cachedAttrs, mapPoint){
         try {
           const current = Number(cachedAttrs?.Clicks ?? 0);
 
-          const res = await roadsLayer.applyEdits({
+          await layer.applyEdits({
             updateFeatures: [{ attributes: { OBJECTID: oid, Clicks: current + 1 } }]
           });
 
           // Query the fresh value so we can show it in a popup
-          const q = roadsLayer.createQuery();
+          const q = layer.createQuery();
           q.objectIds = [oid];
           q.outFields = ["OBJECTID","Clicks","ST_SEG_KEY"];
-          const fs = await roadsLayer.queryFeatures(q);
+          const fs = await layer.queryFeatures(q);
           const f  = fs.features[0];
           const newClicks = f?.attributes?.Clicks;
 
           // Popup confirmation
-          view.popup.open({
+          mapView.popup.open({
             location: mapPoint,
             title: "Recorded ✓",
             content: `Segment clicks: <b>${newClicks}</b>`,
             dockEnabled: false
           });
-          // auto close shortly
-          setTimeout(() => view.popup.close(), 1200);
+          setTimeout(() => mapView.popup.close(), 1200);
 
         } catch (err) {
           console.error("Increment failed", err);
-          view.popup.open({
+          mapView.popup.open({
             location: mapPoint,
             title: "Error",
             content: "Could not record this click."
           });
-          setTimeout(() => view.popup.close(), 1600);
+          setTimeout(() => mapView.popup.close(), 1600);
         }
       }
 
       // INCREMENT MANY (route mode)
-      async function incrementMany(oids){
+      async function incrementMany(layer, oids){
         if (!oids.length) return;
         try {
-          // fetch freshest Clicks values for all OIDs to avoid overwrite issues
-          const query = roadsLayer.createQuery();
+          // fetch freshest Clicks values for all OIDs to avoid overwrite
+          const query = layer.createQuery();
           query.objectIds = oids;
           query.outFields = ["OBJECTID", "Clicks"];
-          const fresh = await roadsLayer.queryFeatures(query);
+          const fresh = await layer.queryFeatures(query);
 
           const updates = fresh.features.map(f => ({
             attributes: {
@@ -193,7 +222,7 @@
             }
           }));
 
-          await roadsLayer.applyEdits({ updateFeatures: updates });
+          await layer.applyEdits({ updateFeatures: updates });
         } catch (err) {
           console.error("Batch increment failed", err);
         }
@@ -205,7 +234,7 @@
         recordBtn.disabled = true;
 
         const oids = Array.from(selectedOIDs);
-        await incrementMany(oids);
+        await incrementMany(roadsLayer, oids);
 
         // Route confirmation popup (center of view)
         view.popup.open({
@@ -216,8 +245,9 @@
         });
         setTimeout(() => view.popup.close(), 1400);
 
-        // clear selection
+        // clear selection + highlight
         selectedOIDs.clear();
+        clearRouteHighlight();
         updateRecordBtnLabel();
         recordBtn.disabled = true;
       });
@@ -228,5 +258,3 @@
   </script>
 </body>
 </html>
-
-
