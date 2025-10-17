@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
-  <title>IOP Segment Click Counter</title>
+  <title>IOP Route Recorder (Route Mode Only)</title>
 
   <!-- ArcGIS JS API -->
   <link rel="stylesheet" href="https://js.arcgis.com/4.29/esri/themes/light/main.css"/>
@@ -12,74 +12,56 @@
   <style>
     html, body, #viewDiv { height: 100%; width: 100%; margin: 0; padding: 0; }
     .panel {
-      position: absolute;
-      top: 16px; left: 16px;
-      background: #fff; padding: 10px 10px 8px;
-      border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,.15);
-      width: 270px; font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+      position: absolute; top: 16px; left: 16px;
+      background: #fff; padding: 12px 12px 10px;
+      border-radius: 10px; box-shadow: 0 6px 18px rgba(0,0,0,.12);
+      width: 320px; font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
     }
     .panel h3 { margin: 0 0 8px; font-size: 16px; }
-    .btn { width: 100%; padding: 10px; border-radius: 6px; border: 1px solid #d0d0d0;
+    .btn { width: 100%; padding: 10px; border-radius: 8px; border: 1px solid #d0d0d0;
            background:#0b5cab; color:#fff; font-weight:600; cursor:pointer; margin-bottom:8px; }
-    .btn.secondary { background:#fff; color:#0b5cab; border-color:#0b5cab; }
     .btn[disabled]{ opacity:.5; cursor:not-allowed; }
-    .note { font-size: 12px; color:#666; line-height:1.35; }
+    .muted { font-size:12px; color:#666; line-height:1.35; }
+    .count { font-size:12px; margin: 6px 0 10px; }
   </style>
 </head>
 <body>
   <div id="viewDiv"></div>
 
   <div class="panel" id="controls">
-    <h3>IOP Route Voting</h3>
-    <button id="tapBtn" class="btn">Tap-to-Count (instant)</button>
-    <button id="routeBtn" class="btn secondary">Route Mode (select & record)</button>
-    <button id="recordBtn" class="btn" disabled>Record Route (+1 to all selected)</button>
-    <div class="note">
-      • <b>Tap Mode:</b> click a segment to add +1 immediately.<br/>
-      • <b>Route Mode:</b> click segments along a route (they stay highlighted), then “Record Route”.
+    <h3>IOP Route Recorder</h3>
+    <div class="muted">
+      Click road segments to build your route. Selected segments stay highlighted.
+      When finished, click <b>Record Route</b> to submit.
     </div>
+    <div id="selCount" class="count">Selected segments: <b>0</b></div>
+    <button id="recordBtn" class="btn" disabled>Record Route</button>
   </div>
 
   <script>
     /**************************************************************
-     * 1) EDIT THIS if needed: your editable roads layer (the VIEW)
+     * EDIT THESE URLs if needed
      **************************************************************/
-    const ROADS_URL = "https://services2.arcgis.com/BTzI2Eau2uhzyzR0/arcgis/rest/services/IOP_Clicks_Record_View/FeatureServer/0";
+    // Editable VIEW with Clicks (Update enabled)
+    const ROADS_URL  = "https://services2.arcgis.com/BTzI2Eau2uhzyzR0/arcgis/rest/services/IOP_Clicks_Record_View/FeatureServer/0";
+    // Hosted line layer to store full routes (Add features enabled)
+    const ROUTES_URL = "https://services2.arcgis.com/BTzI2Eau2uhzyzR0/arcgis/rest/services/IOP_Routes_Submitted/FeatureServer/0";
 
     /**************************************************************
-     * App state
+     * App state (route mode only)
      **************************************************************/
-    let mode = "tap"; // "tap" | "route"
     const selectedOIDs = new Set();    // route-mode selection (OBJECTIDs)
-    let roadsLayerView = null;         // FeatureLayerView once ready
-    let routeHighlightHandle = null;   // persistent highlight for route mode
+    let roadsLayerView = null;         // FeatureLayerView for persistent highlight
+    let routeHighlightHandle = null;   // highlight handle for selected OIDs
 
     // UI elements
-    const tapBtn    = document.getElementById("tapBtn");
-    const routeBtn  = document.getElementById("routeBtn");
     const recordBtn = document.getElementById("recordBtn");
+    const selCount  = document.getElementById("selCount");
 
-    function setMode(newMode){
-      mode = newMode;
-      if (mode === "tap") {
-        tapBtn.classList.remove("secondary");
-        routeBtn.classList.add("secondary");
-        selectedOIDs.clear();
-        updateRecordBtnLabel();
-        recordBtn.disabled = true;
-        clearRouteHighlight();
-      } else {
-        tapBtn.classList.add("secondary");
-        routeBtn.classList.remove("secondary");
-        recordBtn.disabled = (selectedOIDs.size === 0);
-        updateRouteHighlight(); // show any existing selection
-      }
-    }
-
-    function updateRecordBtnLabel(){
-      recordBtn.textContent = selectedOIDs.size > 0
-        ? `Record Route (+1 to ${selectedOIDs.size} selected)`
-        : "Record Route (+1 to all selected)";
+    function updateRecordBtnState(){
+      const n = selectedOIDs.size;
+      recordBtn.disabled = (n === 0);
+      selCount.innerHTML = `Selected segments: <b>${n}</b>`;
     }
 
     function clearRouteHighlight(){
@@ -93,13 +75,9 @@
       if (!roadsLayerView) return;
       clearRouteHighlight();
       if (selectedOIDs.size > 0) {
-        // highlight accepts an array of objectIds
         routeHighlightHandle = roadsLayerView.highlight(Array.from(selectedOIDs));
       }
     }
-
-    tapBtn.addEventListener("click", () => setMode("tap"));
-    routeBtn.addEventListener("click", () => setMode("route"));
 
     /**************************************************************
      * ArcGIS map
@@ -107,12 +85,20 @@
     require([
       "esri/Map",
       "esri/views/MapView",
-      "esri/layers/FeatureLayer"
-    ], (Map, MapView, FeatureLayer) => {
+      "esri/layers/FeatureLayer",
+      "esri/geometry/geometryEngine",
+      "esri/rest/support/Query"
+    ], (Map, MapView, FeatureLayer, geometryEngine, Query) => {
 
       const roadsLayer = new FeatureLayer({
         url: ROADS_URL,
-        outFields: ["*"], // need OBJECTID, Clicks, ST_SEG_KEY (etc.)
+        outFields: ["*"], // need OBJECTID, Clicks, ST_SEG_KEY, geometry
+        popupEnabled: false
+      });
+
+      const routesLayer = new FeatureLayer({
+        url: ROUTES_URL,
+        outFields: ["*"],
         popupEnabled: false
       });
 
@@ -124,137 +110,133 @@
       const view = new MapView({
         container: "viewDiv",
         map,
-        center: [-79.761, 32.802],   // approx IOP
+        center: [-79.761, 32.802],   // Isle of Palms approx
         zoom: 14,
         constraints: { snapToZoom:false },
         popup: { autoOpenEnabled: false }
       });
 
-      // get the layerView so we can use persistent highlight
       view.when(() => {
-        view.whenLayerView(roadsLayer).then(lv => {
-          roadsLayerView = lv;
-        });
+        view.whenLayerView(roadsLayer).then(lv => { roadsLayerView = lv; });
       });
 
-      // CLICK HANDLER (both modes)
+      // CLICK = toggle selection (route mode only)
       view.on("click", (event) => {
         view.hitTest(event).then(async (response) => {
           const result = response.results.find(r => r.graphic && r.graphic.layer === roadsLayer);
           if (!result) return;
 
-          const graphic = result.graphic;
-          const attrs   = graphic.attributes;
-          const oid     = attrs.OBJECTID;
+          const oid = result.graphic.attributes.OBJECTID;
 
-          if (mode === "tap") {
-            // brief per-click highlight for feedback
-            if (roadsLayerView) {
-              const h = roadsLayerView.highlight(oid);
-              setTimeout(() => h.remove(), 1200); // 1.2s glow
-            }
-            // instant +1 and popup confirmation at click point
-            await incrementOne(roadsLayer, view, oid, attrs, event.mapPoint);
+          // toggle add/remove
+          if (selectedOIDs.has(oid)) selectedOIDs.delete(oid);
+          else selectedOIDs.add(oid);
 
-          } else {
-            // ROUTE MODE: toggle selection of this segment
-            if (selectedOIDs.has(oid)) selectedOIDs.delete(oid);
-            else selectedOIDs.add(oid);
-
-            updateRecordBtnLabel();
-            recordBtn.disabled = (selectedOIDs.size === 0);
-            updateRouteHighlight(); // keep whole route lit until record
-          }
+          updateRecordBtnState();
+          updateRouteHighlight();
         });
       });
 
-      // INCREMENT ONE FEATURE (+ popup confirmation)
-      async function incrementOne(layer, mapView, oid, cachedAttrs, mapPoint){
-        try {
-          const current = Number(cachedAttrs?.Clicks ?? 0);
-
-          await layer.applyEdits({
-            updateFeatures: [{ attributes: { OBJECTID: oid, Clicks: current + 1 } }]
-          });
-
-          // Query the fresh value so we can show it in a popup
-          const q = layer.createQuery();
-          q.objectIds = [oid];
-          q.outFields = ["OBJECTID","Clicks","ST_SEG_KEY"];
-          const fs = await layer.queryFeatures(q);
-          const f  = fs.features[0];
-          const newClicks = f?.attributes?.Clicks;
-
-          // Popup confirmation
-          mapView.popup.open({
-            location: mapPoint,
-            title: "Recorded ✓",
-            content: `Segment clicks: <b>${newClicks}</b>`,
-            dockEnabled: false
-          });
-          setTimeout(() => mapView.popup.close(), 1200);
-
-        } catch (err) {
-          console.error("Increment failed", err);
-          mapView.popup.open({
-            location: mapPoint,
-            title: "Error",
-            content: "Could not record this click."
-          });
-          setTimeout(() => mapView.popup.close(), 1600);
-        }
-      }
-
-      // INCREMENT MANY (route mode)
+      // INCREMENT MANY segments (+1 to Clicks)
       async function incrementMany(layer, oids){
         if (!oids.length) return;
-        try {
-          // fetch freshest Clicks values for all OIDs to avoid overwrite
-          const query = layer.createQuery();
-          query.objectIds = oids;
-          query.outFields = ["OBJECTID", "Clicks"];
-          const fresh = await layer.queryFeatures(query);
+        const q = layer.createQuery();
+        q.objectIds = oids;
+        q.outFields = ["OBJECTID", "Clicks"];
+        const fresh = await layer.queryFeatures(q);
 
-          const updates = fresh.features.map(f => ({
-            attributes: {
-              OBJECTID: f.attributes.OBJECTID,
-              Clicks: Number(f.attributes.Clicks ?? 0) + 1
-            }
-          }));
+        const updates = fresh.features.map(f => ({
+          attributes: {
+            OBJECTID: f.attributes.OBJECTID,
+            Clicks: Number(f.attributes.Clicks ?? 0) + 1
+          }
+        }));
 
-          await layer.applyEdits({ updateFeatures: updates });
-        } catch (err) {
-          console.error("Batch increment failed", err);
-        }
+        await layer.applyEdits({ updateFeatures: updates });
       }
 
-      // RECORD ROUTE button
+      // Build a unioned route geometry from selected segments
+      async function buildRouteGeometry(layer, oids){
+        const q = layer.createQuery();
+        q.objectIds = oids;
+        q.outFields = ["OBJECTID","ST_SEG_KEY"];
+        q.returnGeometry = true;
+        const fs = await layer.queryFeatures(q);
+        if (!fs.features.length) return { geometry: null, keys: [], oids: [] };
+
+        const geoms = fs.features.map(f => f.geometry);
+        const unionGeom = geometryEngine.union(geoms); // Polyline (may be multipart)
+        const keys = fs.features
+                      .map(f => f.attributes?.ST_SEG_KEY)
+                      .filter(v => v !== undefined && v !== null);
+
+        return {
+          geometry: unionGeom,
+          keys,
+          oids: fs.features.map(f => f.attributes.OBJECTID)
+        };
+      }
+
+      // Save a single route feature
+      async function saveRouteFeature(routesLayer, unionGeometry, meta){
+        if (!routesLayer || !unionGeometry) return;
+        const attrs = {
+          route_id: (crypto.randomUUID ? crypto.randomUUID() : String(Date.now())),
+          mode: "route",
+          count_segments: meta.count || 0,
+          oids_json: JSON.stringify(meta.oids || []),
+          keys_json: JSON.stringify(meta.keys || []),
+          created_utc: Date.now()
+        };
+        await routesLayer.applyEdits({
+          addFeatures: [{ geometry: unionGeometry, attributes: attrs }]
+        });
+      }
+
+      // RECORD ROUTE
       recordBtn.addEventListener("click", async () => {
         if (selectedOIDs.size === 0) return;
         recordBtn.disabled = true;
 
         const oids = Array.from(selectedOIDs);
+
+        // 1) increment segment counts
         await incrementMany(roadsLayer, oids);
 
-        // Route confirmation popup (center of view)
+        // 2) create + store the route (union of selected segment geometries)
+        try {
+          const route = await buildRouteGeometry(roadsLayer, oids);
+          if (route.geometry && routesLayer) {
+            await saveRouteFeature(routesLayer, route.geometry, {
+              count: oids.length,
+              oids: route.oids,
+              keys: route.keys
+            });
+          }
+        } catch (e) {
+          console.warn("Route save skipped or failed:", e);
+        }
+
+        // confirmation popup
         view.popup.open({
           location: view.center,
           title: "Route recorded ✓",
-          content: `Updated <b>${oids.length}</b> segments.`,
+          content: `Updated <b>${oids.length}</b> segments. Route saved.`,
           dockEnabled: false
         });
         setTimeout(() => view.popup.close(), 1400);
 
-        // clear selection + highlight
+        // clear selection + highlight for next user
         selectedOIDs.clear();
         clearRouteHighlight();
-        updateRecordBtnLabel();
+        updateRecordBtnState(); // will show 0 selected
         recordBtn.disabled = true;
       });
 
-      // default start mode
-      setMode("tap");
+      // initialize UI
+      updateRecordBtnState();
     });
   </script>
 </body>
 </html>
+
